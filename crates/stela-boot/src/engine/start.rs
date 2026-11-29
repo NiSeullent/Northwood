@@ -2587,6 +2587,7 @@ fn start_platform(
     );
     crate::native_idle::install(
         host_acpi.and_then(|acpi| acpi.processor_idle(crate::native_idle::capabilities())),
+        handoff.tsc_hz,
     );
     Platform {
         acpi: host_acpi,

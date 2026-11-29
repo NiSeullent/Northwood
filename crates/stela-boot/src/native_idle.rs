@@ -9,7 +9,7 @@ use core::{
         x86_64::{__cpuid, __cpuid_count},
     },
     ptr,
-    sync::atomic::{AtomicPtr, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
 };
 use stela_drivers::platform::acpi::processor::{
     self, Admitted, CState, Cpu, CstError, Declaration, Declared, Enter, Handshake, IdleHistory,
@@ -47,6 +47,13 @@ unsafe impl Sync for Admission {}
 /// The declared processors by APIC ID, published once by [`install`] when
 /// any has states. Without one, a wait halts without asking which CPU it is.
 static PROCESSORS: AtomicPtr<Vec<Processor>> = AtomicPtr::new(ptr::null_mut());
+
+/// The handoff's TSC rate, which times each wait for its CPU's idle history;
+/// stored by [`install`] before it publishes [`PROCESSORS`]. The engine image
+/// must not ask `firmware::tsc_hz` instead: its copy of that search has not
+/// run, and would read the firmware's system table, which the engine's roots
+/// do not map.
+static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 
 /// The line MONITOR arms. Nothing writes it, so only interrupts end a wait.
 #[repr(align(64))]
@@ -95,7 +102,8 @@ pub(crate) fn capabilities() -> u32 {
 
 /// Install the firmware's idle declaration, or report why idle halts.
 /// This processor's states, and each one it leaves out, are reported.
-pub(crate) fn install(declaration: Option<Declaration>) {
+/// `tsc_hz` is the handoff's TSC rate.
+pub(crate) fn install(declaration: Option<Declaration>, tsc_hz: u64) {
     let Some(declaration) = declaration else {
         crate::output::arguments(format_args!(
             "HOST IDLE: no ACPI processor declaration; processors halt\n"
@@ -172,6 +180,7 @@ pub(crate) fn install(declaration: Option<Declaration>) {
             refused.join(", ")
         ));
     }
+    TSC_HZ.store(tsc_hz, Ordering::Relaxed);
     PROCESSORS.store(Box::leak(Box::new(processors)), Ordering::Release);
 }
 
@@ -297,7 +306,7 @@ pub(crate) unsafe fn wait_with(budget_us: impl FnOnce() -> Option<u64>, ring: Op
         _ => unsafe { asm!("sti", "hlt", "cli", options(nostack)) },
     }
     if let (Some(admission), Some(began)) = (admission, began) {
-        let hz = crate::firmware::tsc_hz();
+        let hz = TSC_HZ.load(Ordering::Relaxed);
         if hz != 0 {
             let us = u128::from(rdtsc().wrapping_sub(began)) * 1_000_000 / u128::from(hz);
             // SAFETY: as above; the interrupt that ended the wait was taken.
